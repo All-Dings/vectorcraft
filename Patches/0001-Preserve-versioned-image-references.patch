@@ -8,13 +8,29 @@ engine: Preserve versioned external image references
 Original-All-Dings-Commit: ff3e4d0809e342782a33493b0435e1c20d788052
 
 ---
-Index: vectorcraft/crates/engine/src/cmd/external_images.rs
-===================================================================
+--- a/crates/engine/src/cmd.rs
++++ b/crates/engine/src/cmd.rs
+@@ -34,6 +34,7 @@
+ mod edit;
+ mod effectcmd;
+ pub mod expand;
++mod external_images;
+ pub(crate) mod fileinfo;
+ pub mod fileio;
+ pub mod findfiles;
+@@ -463,6 +464,7 @@
+         v.extend(newdoc::specs());
+         v.extend(place::specs());
+         v.extend(links::specs());
++        v.extend(external_images::specs());
+         v.extend(linkfiles::specs());
+         v.extend(pdfcmds::specs());
+         v.extend(fileio::dxf::specs());
 --- /dev/null
-+++ vectorcraft/crates/engine/src/cmd/external_images.rs
-@@ -0,0 +1,176 @@
++++ b/crates/engine/src/cmd/external_images.rs
+@@ -0,0 +1,184 @@
 +//! Host-supplied bytes for ordinary relative image links. No network access.
-+use super::*;
++use super::{CommandSpec, Result, Session, Value, always, bad, cmd, fileio, str_param};
 +use serde_json::json;
 +use std::collections::BTreeSet;
 +use std::sync::Arc;
@@ -60,6 +76,13 @@ Index: vectorcraft/crates/engine/src/cmd/external_images.rs
 +    Ok(())
 +}
 +
++/// Validate the host's pixels and prepare the linked preview before changing any document.
++fn linked_raster(bytes: &[u8]) -> Result<fileio::RasterImage> {
++    let mut img = fileio::raster_image(bytes)?;
++    img.blob = super::links::readable(img.blob, super::links::kept_unread(bytes), true)?;
++    Ok(img)
++}
++
 +fn open(s: &mut Session, p: &Value) -> Result<Value> {
 +    let r = reference(p, "links.openExternal")?;
 +    check_size(p)?;
@@ -67,7 +90,7 @@ Index: vectorcraft/crates/engine/src/cmd/external_images.rs
 +    if src.bytes.len() > 64 * 1024 * 1024 {
 +        return Err(bad("links.external", "image exceeds 64 MiB"));
 +    }
-+    let img = fileio::raster_image(&src.bytes)?;
++    let img = linked_raster(&src.bytes)?;
 +    let result = fileio::open_bytes(s, src.name, &src.bytes, None)?;
 +    let st = s.doc_mut()?;
 +    let d = Arc::make_mut(&mut st.doc);
@@ -108,7 +131,7 @@ Index: vectorcraft/crates/engine/src/cmd/external_images.rs
 +    if src.bytes.len() > 64 * 1024 * 1024 {
 +        return Err(bad("links.external", "image exceeds 64 MiB"));
 +    }
-+    let img = fileio::raster_image(&src.bytes)?;
++    let img = linked_raster(&src.bytes)?;
 +    let mut targets = vec![];
 +    for st in s.documents() {
 +        let mut found = false;
@@ -168,6 +191,7 @@ Index: vectorcraft/crates/engine/src/cmd/external_images.rs
 +        let reference = "picture.V.1.png";
 +        let mut s = Session::new();
 +        open(&mut s, &json!({"reference":reference, "name":"picture.png", "dataBase64":data})).unwrap();
++        assert!(s.doc().unwrap().doc.images.values().any(|blob| blob.proxy.is_some()));
 +        s.execute("select.all", &json!({})).unwrap();
 +        s.execute("edit.copy", &json!({})).unwrap();
 +        s.execute("file.new", &json!({})).unwrap();
@@ -189,84 +213,11 @@ Index: vectorcraft/crates/engine/src/cmd/external_images.rs
 +        assert_eq!(saved, saved_again);
 +    }
 +}
-Index: vectorcraft/crates/engine/src/cmd/mod.rs
-===================================================================
---- vectorcraft.orig/crates/engine/src/cmd/mod.rs
-+++ vectorcraft/crates/engine/src/cmd/mod.rs
-@@ -21,6 +21,7 @@ mod draw2;
- mod edit;
- mod effectcmd;
- pub mod expand;
-+mod external_images;
- pub(crate) mod fileinfo;
- pub mod fileio;
- pub mod findfiles;
-@@ -282,6 +283,7 @@ pub fn command_specs() -> &'static [Comm
-         v.extend(newdoc::specs());
-         v.extend(place::specs());
-         v.extend(links::specs());
-+        v.extend(external_images::specs());
-         v.extend(linkfiles::specs());
-         v.extend(pdfcmds::specs());
-         v.extend(fileio::dxf::specs());
-Index: vectorcraft/crates/ui-egui/src/dialogs/missing_links.rs
-===================================================================
---- vectorcraft.orig/crates/ui-egui/src/dialogs/missing_links.rs
-+++ vectorcraft/crates/ui-egui/src/dialogs/missing_links.rs
-@@ -57,6 +57,19 @@ pub fn after_open(app: &mut VectorcraftA
-     super::settle(app);
- }
- 
-+/// A host supplied the original bytes; remove only that link from the pending prompt.
-+pub(crate) fn supplied(app: &mut VectorcraftApp, reference: &str) {
-+    let Some(dialog) = app.ui.dialog.as_mut().filter(|d| d.kind == KIND) else { return };
-+    let Some(rows) = dialog.fields.get_mut("missing").and_then(Value::as_array_mut) else { return };
-+    rows.retain(|row| row["path"].as_str() != Some(reference));
-+    if rows.is_empty() {
-+        let modified = dialog.fields.get("modified").and_then(Value::as_array).cloned().unwrap_or_default();
-+        app.ui.dialog = None;
-+        ask_update(app, modified);
-+        super::settle(app);
-+    }
-+}
-+
- fn open(app: &mut VectorcraftApp, missing: Vec<Value>, modified: Vec<Value>) {
-     app.ui.dialog = Some(Dialog::new(KIND, json!({ "missing": missing, "modified": modified, "applyToAll": false, "path": "" })));
- }
-@@ -195,6 +208,26 @@ mod tests {
-     use super::*;
-     use vectorcraft_engine::Session;
- 
-+    #[test]
-+    fn supplied_link_removes_only_its_prompt_entry() {
-+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-+        app.ui.dialog = Some(Dialog::new(
-+            KIND,
-+            json!({"missing":[
-+            {"path":"a.png","ids":[1]}, {"path":"b.png","ids":[2]}
-+        ],"modified":[]}),
-+        ));
-+        supplied(&mut app, "unrelated.png");
-+        assert_eq!(app.ui.dialog.as_ref().unwrap().fields["missing"].as_array().unwrap().len(), 2);
-+        supplied(&mut app, "a.png");
-+        assert_eq!(app.ui.dialog.as_ref().unwrap().fields["missing"][0]["path"], "b.png");
-+        supplied(&mut app, "b.png");
-+        assert!(app.ui.dialog.is_none());
-+        app.ui.dialog = Some(Dialog::new("saveChanges", json!({})));
-+        supplied(&mut app, "a.png");
-+        assert_eq!(app.ui.dialog.as_ref().unwrap().kind, "saveChanges");
-+    }
-+
-     fn frame(app: &mut VectorcraftApp) -> String {
-         crate::tests_labels::painted_text(app, |app, ui| super::super::show(app, ui.ctx()))
-     }
-Index: vectorcraft/crates/ui-egui/src/lib.rs
-===================================================================
---- vectorcraft.orig/crates/ui-egui/src/lib.rs
-+++ vectorcraft/crates/ui-egui/src/lib.rs
-@@ -913,6 +913,12 @@ impl VectorcraftApp {
-             self.publish_clipboard();
-         }
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -483,6 +483,12 @@
+         dialogs::plugin::after_command(self, id, &params, &r, plugins_before);
+         let copied = r.as_ref().is_ok_and(|v| self.publish_copy(id, v));
          self.sync_views();
 +        if id == "links.supplyExternal"
 +            && r.as_ref().is_ok_and(|v| v["resolved"].as_u64().unwrap_or(0) > 0)
@@ -274,13 +225,73 @@ Index: vectorcraft/crates/ui-egui/src/lib.rs
 +        {
 +            dialogs::missing_links::supplied(self, reference);
 +        }
+         self.refresh_replace_font_warning(false);
          // File › Revert replaces the document in its tab, keeps the tab's view and starts the tool afresh.
          self.follow_artboard_tool(artboards);
-         match &r {
-Index: vectorcraft/docs/all-dings-addons.md
-===================================================================
+--- a/crates/ui-egui/src/dialogs/missing_links.rs
++++ b/crates/ui-egui/src/dialogs/missing_links.rs
+@@ -368,6 +368,33 @@
+     dialogs.with(|h| h.open(dialog));
+ }
+ 
++/// The host restored a missing image. Keep the dialog and its answer queue in sync.
++pub(crate) fn supplied(app: &mut VectorcraftApp, reference: &str) {
++    let (Some(dialogs), Some(ctx), Some(ask)) = (app.dialogs(), app.ui_ctx.as_ref(), app.link_asks.as_mut()) else { return };
++    if ask.back || app.session.active().is_none_or(|st| st.uid != ask.document || st.reverts != ask.reverts) {
++        return;
++    }
++    let matches = |row: &Value| row["path"].as_str() == Some(reference);
++    if !ask.missing.iter().any(matches) {
++        return;
++    }
++    let advance = dialogs.with(|h| {
++        let Some(dialog) = h.get_mut::<MissingLinksDialog>() else { return false };
++        if !ask.missing.first().is_some_and(matches) {
++            // A later file arrived. Keep the current answer and its file picker intact.
++            ask.missing.retain(|row| !matches(row));
++            dialog.ask.missing.clone_from(&ask.missing);
++            return false;
++        }
++        // A pending picker belongs only to this file. Consume its cancellation before asking about the next.
++        h.cancel::<MissingLinksDialog>(ctx) && h.take::<MissingLinksDialog>().is_some()
++    });
++    if advance && let Some(mut ask) = app.link_asks.take() {
++        ask.missing.retain(|row| !matches(row));
++        ask_next(app, ask.missing, ask.modified, ask.notes);
++    }
++}
++
+ /// The status bar shows the open's notes again, after the line about the modified files when
+ /// Update Links doesn't ask about them ([`crate::io::show_opened`]): the rest of the questions are
+ /// not asked.
+@@ -560,6 +587,25 @@
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn supplied_link_removes_only_its_prompt_entry() {
++        let mut app = drive::app();
++        let data = vectorcraft_format::base64_encode(&png([10, 20, 30]));
++        let params = json!({"reference": "a.png", "name": "a.png", "dataBase64": data});
++        app.run("links.openExternal", params.clone()).unwrap();
++        let rows = ["a.png", "b.png", "c.png"].map(|path| json!({"name": path, "path": path, "ids": [1]}));
++        open(&mut app, rows.to_vec(), vec![], &[]);
++        supplied(&mut app, "unrelated.png");
++        assert_eq!(drive::fields::<MissingLinksDialog>(&app)["missing"].as_array().unwrap().len(), 3);
++        supplied(&mut app, "b.png");
++        assert_eq!(drive::fields::<MissingLinksDialog>(&app)["missing"], json!([rows[0], rows[2]]));
++        assert_eq!(app.run("links.supplyExternal", params).unwrap()["resolved"], 1);
++        assert_eq!(asked_name(&app), "c.png");
++        supplied(&mut app, "c.png");
++        assert!(!drive::is_open::<MissingLinksDialog>(&app));
++        assert!(app.link_asks.is_none());
++    }
++
+     fn png(rgb: [u8; 3]) -> Vec<u8> {
+         let [r, g, b] = rgb;
+         let img = craft_image_codecs::Image::from_raw(
 --- /dev/null
-+++ vectorcraft/docs/all-dings-addons.md
++++ b/docs/all-dings-addons.md
 @@ -0,0 +1,20 @@
 +# All-Dings Addons
 +

@@ -1,9 +1,9 @@
 //! SVG Options across each other: every styling, id mode and tspan mode reads back, and linked
 //! images are named after their bytes (and are formats browsers show).
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, ImageBlob, ImageObject, Node, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_svg::{ExportOptions, ImageMode, ObjectIds, Styling, export, export_full, import};
 
 /// A red rectangle with an awkward name, point type and area type of two paragraphs each.
@@ -43,7 +43,7 @@ fn many_css_styles_preserve_first_use_numbers() {
 
     for (styling, definition_marker) in [(Styling::InternalCss, ".cls-"), (Styling::StyleEntities, "<!ENTITY st")] {
         let svg = export(&d, &ExportOptions { styling, ..Default::default() });
-        let paths: Vec<_> = svg.lines().filter(|line| line.contains("<path ")).collect();
+        let paths: Vec<_> = svg.lines().filter(|line| line.contains("<rect ")).collect();
         assert_eq!(paths.len(), 259, "{styling:?}");
         for (i, path) in paths.iter().enumerate() {
             let number = if i < 256 { i + 1 } else { [1, 129, 256][i - 256] };

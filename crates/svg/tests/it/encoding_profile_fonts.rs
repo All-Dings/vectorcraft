@@ -2,13 +2,14 @@
 //! back, entity styling parses in usvg, SVG Tiny 1.2 has no filters, masks, symbols or style
 //! sheets, and embedded fonts hold only the glyphs used where their licence allows it.
 
+use craft_svg::tree::usvg;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use skrifa::raw::TableProvider;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Node, NodeKind, OpacityMask, Symbol, TextObject, TextRun};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_svg::{Encoding, ExportOptions, Profile, Styling, compress_bytes, editing, export_full, import, text_of};
 use vectorcraft_testkit::format::base64_decode;
 
@@ -140,7 +141,7 @@ fn tiny_has_no_filters_masks_symbols_or_style_sheets() {
         Some(Box::new(OpacityMask::new(Node::path(d.alloc_id(), shapes::ellipse(Rect::new(80.0, 10.0, 130.0, 60.0)), fill(255, 255, 255)), true)));
     add(&mut d, b);
     let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), fill(0, 128, 0));
-    d.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(art) });
+    d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(art) });
     add(&mut d, Node::new(vectorcraft_doc::NodeId(0), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((200.0, 30.0)) }));
     let mut c = Node::path(
         vectorcraft_doc::NodeId(0),
@@ -321,7 +322,7 @@ fn font_licences_are_respected() {
     let size = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf").len();
     assert!(fonts[0].2.len() + 64 >= size, "embedded whole: {} of {size} bytes", fonts[0].2.len());
     assert!(o.warnings.iter().any(|w| w.contains("Sealed Sans 3") && w.contains("doesn't allow embedding")), "{:?}", o.warnings);
-    assert!(o.warnings.iter().any(|w| w.contains("Wholed Sans 3") && w.contains("whole")), "{:?}", o.warnings);
+    assert!(o.setting_notes.iter().any(|w| w.contains("Wholed Sans 3") && w.contains("whole")), "{:?}", o.setting_notes);
 }
 
 proptest::proptest! {
